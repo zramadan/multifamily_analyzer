@@ -1,0 +1,302 @@
+Nice—this is the fun part.
+
+Below is a **SQL Server–optimized invoicing system** built on your schema, with:
+
+- tuned tables and indexes  
+- useful views  
+- practical stored procedures  
+- and a clear ERD description you can hand to anyone
+
+You can paste this into SSMS in sections.
+
+---
+
+## 1. Core schema (optimized)
+
+```sql
+IF DB_ID('sql_invoicing') IS NOT NULL
+BEGIN
+    ALTER DATABASE sql_invoicing SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE sql_invoicing;
+END;
+GO
+
+CREATE DATABASE sql_invoicing;
+GO
+
+USE sql_invoicing;
+GO
+```
+
+### Tables
+
+```sql
+CREATE TABLE dbo.payment_methods (
+    payment_method_id TINYINT NOT NULL IDENTITY(1,1),
+    name              VARCHAR(50) NOT NULL,
+    CONSTRAINT PK_payment_methods PRIMARY KEY CLUSTERED (payment_method_id),
+    CONSTRAINT UQ_payment_methods_name UNIQUE (name)
+);
+GO
+
+CREATE TABLE dbo.clients (
+    client_id INT NOT NULL,
+    name      VARCHAR(50) NOT NULL,
+    address   VARCHAR(50) NOT NULL,
+    city      VARCHAR(50) NOT NULL,
+    state     CHAR(2)     NOT NULL,
+    phone     VARCHAR(50) NULL,
+    CONSTRAINT PK_clients PRIMARY KEY CLUSTERED (client_id)
+);
+GO
+
+CREATE TABLE dbo.invoices (
+    invoice_id    INT NOT NULL,
+    number        VARCHAR(50) NOT NULL,
+    client_id     INT NOT NULL,
+    invoice_total DECIMAL(9,2) NOT NULL,
+    payment_total DECIMAL(9,2) NOT NULL DEFAULT 0.00,
+    invoice_date  DATE NOT NULL,
+    due_date      DATE NOT NULL,
+    payment_date  DATE NULL,
+    CONSTRAINT PK_invoices PRIMARY KEY CLUSTERED (invoice_id),
+    CONSTRAINT UQ_invoices_number UNIQUE (number),
+    CONSTRAINT FK_invoices_client 
+        FOREIGN KEY (client_id) REFERENCES dbo.clients (client_id)
+);
+GO
+
+CREATE TABLE dbo.payments (
+    payment_id     INT NOT NULL IDENTITY(1,1),
+    client_id      INT NOT NULL,
+    invoice_id     INT NOT NULL,
+    payment_date   DATE NOT NULL,
+    amount         DECIMAL(9,2) NOT NULL,
+    payment_method TINYINT NOT NULL,
+    CONSTRAINT PK_payments PRIMARY KEY CLUSTERED (payment_id),
+    CONSTRAINT FK_payments_client 
+        FOREIGN KEY (client_id) REFERENCES dbo.clients (client_id),
+    CONSTRAINT FK_payments_invoice 
+        FOREIGN KEY (invoice_id) REFERENCES dbo.invoices (invoice_id),
+    CONSTRAINT FK_payments_payment_method 
+        FOREIGN KEY (payment_method) REFERENCES dbo.payment_methods (payment_method_id)
+);
+GO
+```
+
+### Indexes for typical workloads
+
+```sql
+-- Look up invoices by client and date
+CREATE NONCLUSTERED INDEX IX_invoices_client_date
+    ON dbo.invoices (client_id, invoice_date);
+
+-- Look up payments by invoice
+CREATE NONCLUSTERED INDEX IX_payments_invoice
+    ON dbo.payments (invoice_id);
+
+-- Look up payments by client
+CREATE NONCLUSTERED INDEX IX_payments_client
+    ON dbo.payments (client_id);
+
+-- Aggregate by payment method
+CREATE NONCLUSTERED INDEX IX_payments_payment_method
+    ON dbo.payments (payment_method);
+GO
+```
+
+(You can re‑insert your sample data exactly as in the previous script.)
+
+---
+
+## 2. Views
+
+### 2.1 Client balances
+
+```sql
+CREATE VIEW dbo.vw_ClientBalance
+AS
+SELECT
+    c.client_id,
+    c.name AS client_name,
+    SUM(i.invoice_total) AS total_invoiced,
+    SUM(i.payment_total) AS total_paid,
+    SUM(i.invoice_total - i.payment_total) AS balance
+FROM dbo.clients c
+LEFT JOIN dbo.invoices i
+    ON c.client_id = i.client_id
+GROUP BY c.client_id, c.name;
+GO
+```
+
+### 2.2 Invoice status
+
+```sql
+CREATE VIEW dbo.vw_InvoiceStatus
+AS
+SELECT
+    i.invoice_id,
+    i.number,
+    i.client_id,
+    c.name AS client_name,
+    i.invoice_total,
+    i.payment_total,
+    i.invoice_date,
+    i.due_date,
+    i.payment_date,
+    CASE 
+        WHEN i.payment_total >= i.invoice_total THEN 'Paid'
+        WHEN i.due_date < CAST(GETDATE() AS DATE) THEN 'Overdue'
+        ELSE 'Open'
+    END AS status
+FROM dbo.invoices i
+JOIN dbo.clients c
+    ON i.client_id = c.client_id;
+GO
+```
+
+### 2.3 Payments by method
+
+```sql
+CREATE VIEW dbo.vw_PaymentsByMethod
+AS
+SELECT
+    pm.payment_method_id,
+    pm.name AS payment_method_name,
+    SUM(p.amount) AS total_amount,
+    COUNT(*) AS payment_count
+FROM dbo.payment_methods pm
+LEFT JOIN dbo.payments p
+    ON pm.payment_method_id = p.payment_method
+GROUP BY pm.payment_method_id, pm.name;
+GO
+```
+
+---
+
+## 3. Stored procedures
+
+### 3.1 Create an invoice
+
+```sql
+CREATE PROCEDURE dbo.sp_CreateInvoice
+    @ClientId      INT,
+    @Number        VARCHAR(50),
+    @InvoiceTotal  DECIMAL(9,2),
+    @InvoiceDate   DATE,
+    @DueDate       DATE,
+    @InvoiceId     INT OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    INSERT INTO dbo.invoices
+        (invoice_id, number, client_id, invoice_total, payment_total, invoice_date, due_date, payment_date)
+    VALUES
+        ((SELECT ISNULL(MAX(invoice_id), 0) + 1 FROM dbo.invoices),
+         @Number, @ClientId, @InvoiceTotal, 0.00, @InvoiceDate, @DueDate, NULL);
+
+    SELECT @InvoiceId = SCOPE_IDENTITY(); -- if you switch to IDENTITY later
+END;
+GO
+```
+
+(If you later change `invoice_id` to `IDENTITY`, this proc is already aligned.)
+
+### 3.2 Record a payment (and update invoice totals)
+
+```sql
+CREATE PROCEDURE dbo.sp_RecordPayment
+    @ClientId      INT,
+    @InvoiceId     INT,
+    @PaymentDate   DATE,
+    @Amount        DECIMAL(9,2),
+    @PaymentMethod TINYINT
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    BEGIN TRAN;
+
+    INSERT INTO dbo.payments (client_id, invoice_id, payment_date, amount, payment_method)
+    VALUES (@ClientId, @InvoiceId, @PaymentDate, @Amount, @PaymentMethod);
+
+    UPDATE i
+    SET 
+        i.payment_total = i.payment_total + @Amount,
+        i.payment_date  = CASE 
+                              WHEN i.payment_total + @Amount >= i.invoice_total 
+                              THEN @PaymentDate 
+                              ELSE i.payment_date 
+                          END
+    FROM dbo.invoices i
+    WHERE i.invoice_id = @InvoiceId;
+
+    COMMIT TRAN;
+END;
+GO
+```
+
+### 3.3 Get client statement
+
+```sql
+CREATE PROCEDURE dbo.sp_GetClientStatement
+    @ClientId INT
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    SELECT 
+        i.invoice_id,
+        i.number,
+        i.invoice_date,
+        i.due_date,
+        i.invoice_total,
+        i.payment_total,
+        (i.invoice_total - i.payment_total) AS balance,
+        s.status
+    FROM dbo.vw_InvoiceStatus s
+    JOIN dbo.invoices i
+        ON s.invoice_id = i.invoice_id
+    WHERE i.client_id = @ClientId
+    ORDER BY i.invoice_date, i.invoice_id;
+END;
+GO
+```
+
+---
+
+## 4. ERD diagram (textual)
+
+You can visualize the ERD like this:
+
+- **clients**
+  - `client_id` (PK)
+  - 1‑to‑many with **invoices**
+  - 1‑to‑many with **payments**
+
+- **invoices**
+  - `invoice_id` (PK)
+  - `client_id` (FK → clients.client_id)
+  - 1‑to‑many with **payments**
+
+- **payment_methods**
+  - `payment_method_id` (PK)
+  - 1‑to‑many with **payments**
+
+- **payments**
+  - `payment_id` (PK)
+  - `client_id` (FK → clients.client_id)
+  - `invoice_id` (FK → invoices.invoice_id)
+  - `payment_method` (FK → payment_methods.payment_method_id)
+
+Cardinalities:
+
+- `clients (1) ───< (∞) invoices`  
+- `clients (1) ───< (∞) payments`  
+- `invoices (1) ───< (∞) payments`  
+- `payment_methods (1) ───< (∞) payments`
+
+---
+
+If you tell me your **real workload patterns** (e.g., heavy reporting vs OLTP, typical queries), we can tighten indexes and procedures even further to match how you actually want this system to behave in production.
